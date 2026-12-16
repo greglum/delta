@@ -23,8 +23,9 @@ import io.delta.kernel.benchmarks.models.WorkloadSpec;
 import io.delta.kernel.benchmarks.models.WriteSpec;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.fs.Path;
-import io.delta.kernel.transaction.UpdateTableTransactionBuilder;
+import io.delta.kernel.internal.tablefeatures.TableFeatures;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.DataFileStatus;
@@ -38,8 +39,8 @@ import org.openjdk.jmh.infra.Blackhole;
  * A WorkloadRunner that executes write workloads as benchmarks. This runner performs one or more
  * commits to a Delta table and measures the performance of those commits.
  *
- * <p>The runner executes commits specified in the {@link WriteSpec}, where each commit contains a
- * set of Delta log actions (add/remove files) defined in external JSON files.
+ * <p>The runner executes commits specified in the {@link WriteSpec}, including data file appends
+ * from external JSON files and inline domain metadata changes.
  *
  * <p>If run as a benchmark using {@link #executeAsBenchmark(Blackhole)}, this measures the time to
  * execute all commits. Setup (loading commit files) and cleanup (reverting changes) are not
@@ -77,6 +78,20 @@ public class WriteRunner extends WorkloadRunner {
     // and will be updated after each commit using the post-commit snapshot.
     snapshot = loadSnapshot(engine, workloadSpec.getTableInfo(), Optional.empty());
 
+    boolean requiresDomainMetadata =
+        workloadSpec.getCommits().stream()
+            .anyMatch(
+                commit ->
+                    !commit.getDomainMetadataAdded().isEmpty()
+                        || !commit.getDomainMetadataRemoved().isEmpty());
+    if (requiresDomainMetadata
+        && !TableFeatures.isDomainMetadataSupported(((SnapshotImpl) snapshot).getProtocol())) {
+      throw new IllegalStateException(
+          "Table does not support the domainMetadata table feature required by the write "
+              + "benchmark spec: "
+              + tableRoot);
+    }
+
     if (commitContents.isEmpty()) {
       for (WriteSpec.CommitSpec commitSpec : workloadSpec.getCommits()) {
         commitContents.add(
@@ -110,19 +125,30 @@ public class WriteRunner extends WorkloadRunner {
   @Override
   public void executeAsBenchmark(Blackhole blackhole) throws Exception {
     // Execute all commits in sequence
-    for (List<DataFileStatus> actions : commitContents) {
-      UpdateTableTransactionBuilder txnBuilder =
-          snapshot.buildUpdateTableTransaction("Delta-Kernel-Benchmarks", Operation.WRITE);
+    List<WriteSpec.CommitSpec> commits = workloadSpec.getCommits();
+    for (int i = 0; i < commits.size(); i++) {
+      WriteSpec.CommitSpec commitSpec = commits.get(i);
+      Transaction txn =
+          snapshot
+              .buildUpdateTableTransaction("Delta-Kernel-Benchmarks", Operation.WRITE)
+              .build(engine);
+      for (WriteSpec.DomainMetadataAddition addition : commitSpec.getDomainMetadataAdded()) {
+        txn.addDomainMetadata(addition.getDomain(), addition.getConfiguration());
+      }
+      commitSpec.getDomainMetadataRemoved().forEach(txn::removeDomainMetadata);
 
-      Transaction txn = txnBuilder.build(engine);
-      Row txnState = txn.getTransactionState(engine);
-      DataWriteContext writeContext =
-          Transaction.getWriteContext(engine, txnState, new HashMap<>() /* partitionValues */);
-      CloseableIterator<Row> add_actions =
-          Transaction.generateAppendActions(
-              engine, txnState, toCloseableIterator(actions.iterator()), writeContext);
-      TransactionCommitResult result =
-          txn.commit(engine, CloseableIterable.inMemoryIterable(add_actions));
+      List<DataFileStatus> dataFiles = commitContents.get(i);
+      CloseableIterable<Row> appendActions = CloseableIterable.emptyIterable();
+      if (!dataFiles.isEmpty()) {
+        Row txnState = txn.getTransactionState(engine);
+        DataWriteContext writeContext =
+            Transaction.getWriteContext(engine, txnState, new HashMap<>() /* partitionValues */);
+        appendActions =
+            CloseableIterable.inMemoryIterable(
+                Transaction.generateAppendActions(
+                    engine, txnState, toCloseableIterator(dataFiles.iterator()), writeContext));
+      }
+      TransactionCommitResult result = txn.commit(engine, appendActions);
 
       long version = result.getVersion();
       blackhole.consume(version);

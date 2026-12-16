@@ -16,7 +16,9 @@
 
 package io.delta.kernel.benchmarks.models;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.delta.kernel.benchmarks.workloadrunners.WorkloadRunner;
@@ -33,7 +35,7 @@ import java.util.stream.Collectors;
 
 /**
  * Workload specification for write benchmarks. Defines test cases for writing to Delta tables with
- * one or more commits containing add/remove actions.
+ * one or more commits containing data file and domain metadata operations.
  *
  * <h2>Usage</h2>
  *
@@ -96,37 +98,91 @@ public class WriteSpec extends WorkloadSpec {
     }
   }
 
-  /**
-   * Container for a single commit's configuration.
-   *
-   * <p>Each commit references a file containing the Delta log JSON actions (add/remove files) to be
-   * committed.
-   */
+  /** Domain metadata to add or update in a commit. */
+  public static class DomainMetadataAddition {
+    @JsonProperty("domain")
+    private final String domain;
+
+    @JsonProperty("configuration")
+    private final String configuration;
+
+    @JsonCreator
+    public DomainMetadataAddition(
+        @JsonProperty(value = "domain", required = true) String domain,
+        @JsonProperty(value = "configuration", required = true) String configuration) {
+      this.domain = Objects.requireNonNull(domain, "domain must not be null");
+      this.configuration = Objects.requireNonNull(configuration, "configuration must not be null");
+    }
+
+    public String getDomain() {
+      return domain;
+    }
+
+    public String getConfiguration() {
+      return configuration;
+    }
+  }
+
+  /** A commit can append data files and add or remove domain metadata. */
   public static class CommitSpec {
     /**
-     * Path to the commit file containing Delta log JSON actions. The path is relative to the spec
-     * directory (where spec.json is located).
+     * Optional path to the JSON file listing data files to append, relative to the spec directory
+     * (where spec.json is located).
      *
      * <p>Example: "commit_a.json"
      */
     @JsonProperty("data_files_path")
-    private String dataFilesPath;
+    private final String dataFilesPath;
 
-    /** Default constructor for Jackson. */
-    public CommitSpec() {}
+    @JsonProperty("domain_metadata_added")
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private final List<DomainMetadataAddition> domainMetadataAdded;
+
+    @JsonProperty("domain_metadata_removed")
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private final List<String> domainMetadataRemoved;
+
+    @JsonCreator
+    public CommitSpec(
+        @JsonProperty("data_files_path") String dataFilesPath,
+        @JsonProperty("domain_metadata_added") List<DomainMetadataAddition> domainMetadataAdded,
+        @JsonProperty("domain_metadata_removed") List<String> domainMetadataRemoved) {
+      if (domainMetadataAdded != null && domainMetadataAdded.stream().anyMatch(Objects::isNull)) {
+        throw new IllegalArgumentException("domain_metadata_added must not contain null elements");
+      }
+      if (domainMetadataRemoved != null
+          && domainMetadataRemoved.stream().anyMatch(Objects::isNull)) {
+        throw new IllegalArgumentException(
+            "domain_metadata_removed must not contain null elements");
+      }
+      this.dataFilesPath = dataFilesPath;
+      this.domainMetadataAdded = domainMetadataAdded;
+      this.domainMetadataRemoved = domainMetadataRemoved;
+    }
 
     public String getDataFilesPath() {
       return dataFilesPath;
     }
 
+    public List<DomainMetadataAddition> getDomainMetadataAdded() {
+      return domainMetadataAdded != null ? domainMetadataAdded : Collections.emptyList();
+    }
+
+    public List<String> getDomainMetadataRemoved() {
+      return domainMetadataRemoved != null ? domainMetadataRemoved : Collections.emptyList();
+    }
+
     /**
-     * Parses the data_files file and returns the list of added and removed data files.
+     * Returns the data files to append, if a data file spec is provided.
      *
      * @param specPath the base path where the commit file is located
      * @throws IOException if there's an error reading or parsing the file
      */
     public List<DataFileStatus> readDataFiles(String specPath, StructType schema)
         throws IOException {
+      if (dataFilesPath == null) {
+        return Collections.emptyList();
+      }
       ObjectMapper mapper = new ObjectMapper();
       String commitFilePath = new Path(specPath, getDataFilesPath()).toString();
 
@@ -139,8 +195,8 @@ public class WriteSpec extends WorkloadSpec {
   }
 
   /**
-   * List of commits to execute in sequence. Each commit contains a reference to a file with Delta
-   * log JSON actions. All commits are executed as part of the timed benchmark.
+   * List of commits to execute in sequence. All commits are executed as part of the timed
+   * benchmark.
    */
   @JsonProperty("commits")
   private List<CommitSpec> commits;

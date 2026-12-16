@@ -625,7 +625,10 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
         val (props, writeOptions) = if (isUC) {
           val effectiveProperties = maybeStageDeltaCreate(ident, properties)
           val (props, writeOptions) = getTablePropsAndWriteOptions(effectiveProperties)
-          expandTableProps(props, writeOptions, spark.sessionState.conf)
+          expandTableProps(
+            props,
+            AbstractDeltaCatalog.withoutFileSystemOptions(writeOptions),
+            spark.sessionState.conf)
           props.remove("test.simulateUC")
           translateUCTableIdProperty(props)
           (props, writeOptions)

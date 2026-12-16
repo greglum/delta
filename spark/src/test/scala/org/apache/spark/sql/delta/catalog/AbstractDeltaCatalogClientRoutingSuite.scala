@@ -41,7 +41,7 @@ import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
- * Unit tests for UC Delta API client wiring and staged write options on
+ * Unit tests for UC Delta API client wiring and create/write options on
  * [[AbstractDeltaCatalog]]. These do not require a UC server.
  */
 class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLCommandTest {
@@ -153,6 +153,47 @@ class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLComm
       assert(!delegate.savedProperties.keys.exists(_.contains(credentialKey)))
       // The marker confirms that the legacy option-to-property path ran during the commit.
       assert(metadata(DeltaOptions.IS_DATAFRAME_WRITER_V1_SAVE_AS_TABLE_OVERWRITE) == "true")
+    }
+  }
+
+  test("direct UC create uses filesystem options without persisting them") {
+    withTempDir { dir =>
+      val location = dir.getCanonicalPath
+      val path = new Path(location)
+      val delegate = new io.unitycatalog.spark.TestUCDelegateCatalog(path)
+      delegate.initialize("test_uc", options())
+      val catalog = new AbstractDeltaCatalog
+      catalog.initialize("test_uc", options("deltaRestApi.enabled" -> "false"))
+      catalog.setDelegateCatalog(delegate)
+
+      val fsOption = "fs.unitycatalog.test.token"
+      val fsValue = "synthetic-option"
+      withSQLConf(DeltaSQLConf.DELTA_LEGACY_STORE_WRITER_OPTIONS_AS_PROPS.key -> "true") {
+        catalog.createTable(
+          Identifier.of(Array("default"), "direct_uc_create"),
+          spark.range(1).schema,
+          Array.empty[Transform],
+          javaMap(
+            TableCatalog.PROP_PROVIDER -> "delta",
+            TableCatalog.PROP_LOCATION -> location,
+            TableCatalog.PROP_IS_MANAGED_LOCATION -> "true",
+            fsOption -> fsValue,
+            (TableCatalog.OPTION_PREFIX + fsOption) -> fsValue,
+            "compression" -> "snappy",
+            (TableCatalog.OPTION_PREFIX + "compression") -> "snappy"))
+      }
+
+      val createLog = DeltaLog.getOrCreateCache(spark.sessionState.conf)
+        .asMap().values().asScala.find { log =>
+          log.dataPath.toUri.getPath == location && log.options.get(fsOption).contains(fsValue)
+        }
+      assert(createLog.exists(_.newDeltaHadoopConf().get(fsOption) == fsValue))
+
+      val metadata = DeltaLog.forTable(spark, path).update().metadata.configuration
+      assert(!metadata.contains(fsOption))
+      assert(metadata("compression") == "snappy")
+      assert(!delegate.savedProperties.keys.exists(_.contains(fsOption)))
+      assert(delegate.savedProperties("compression") == "snappy")
     }
   }
 

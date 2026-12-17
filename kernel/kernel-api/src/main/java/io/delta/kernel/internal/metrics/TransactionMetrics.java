@@ -123,7 +123,12 @@ public class TransactionMetrics {
           numDeletionVectorsDeltaCounter.increment(-1);
           numDeletedRecordsDeltaCounter.increment(-dv.getCardinality());
         });
-    tableFileSizeHistogram.ifPresent(histogram -> histogram.remove(removeFileSize));
+    if (tableFileSizeHistogram.isPresent()
+        && !tableFileSizeHistogram.get().tryRemove(removeFileSize)) {
+      // The base histogram has fewer files or bytes in this bin than the table, so it is wrong.
+      // The histogram is optional: drop it instead of failing the commit.
+      tableFileSizeHistogram = Optional.empty();
+    }
   }
 
   /**

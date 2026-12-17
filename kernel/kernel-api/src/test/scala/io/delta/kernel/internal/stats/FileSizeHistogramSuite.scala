@@ -249,6 +249,24 @@ class FileSizeHistogramSuite extends AnyFunSuite {
     }
   }
 
+  test("tryRemove and tryMinus leave the histogram unchanged when a bin has too few bytes") {
+    def oneFile(size: Long): FileSizeHistogram = {
+      val histogram = FileSizeHistogram.createDefaultHistogram()
+      histogram.insert(size)
+      histogram
+    }
+    val histogram = oneFile(MB)
+    // MB + 1 is in the same bin, which has a file but too few bytes.
+    assert(!histogram.tryRemove(MB + 1))
+    assert(histogram === oneFile(MB))
+    assert(!histogram.tryMinus(oneFile(MB + 1)).isPresent)
+    assert(histogram === oneFile(MB))
+
+    assert(histogram.tryMinus(oneFile(MB)).get === FileSizeHistogram.createDefaultHistogram())
+    assert(histogram.tryRemove(MB))
+    assert(histogram === FileSizeHistogram.createDefaultHistogram())
+  }
+
   test("histogram should be identical after serialization round trip") {
     val histogram = FileSizeHistogram.createDefaultHistogram()
     List(

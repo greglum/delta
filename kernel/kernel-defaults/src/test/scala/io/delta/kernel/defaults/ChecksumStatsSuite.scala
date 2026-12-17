@@ -41,7 +41,7 @@ import io.delta.kernel.utils.{CloseableIterable, CloseableIterator, FileStatus}
 import io.delta.kernel.utils.CloseableIterable.inMemoryIterable
 
 import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.databind.node.{ArrayNode, LongNode, ObjectNode}
 import org.apache.hadoop.conf.Configuration
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -599,6 +599,58 @@ class ChecksumSimpleStatsSuite extends ChecksumStatsSuiteBase with LogReplayBase
         Some(11L),
         Some(35L),
         expectedDvHistogram = Some(Seq(1L, 2L)))
+    }
+  }
+
+  /** Rewrites the CRC at `version` so that its file size histogram has one 100-byte file. */
+  private def undercountFileSizeHistogram(path: String, version: Long): Unit = {
+    val crcPath = buildCrcPath(path, version)
+    val mapper = new ObjectMapper()
+    val crc = mapper.readTree(Files.readAllBytes(crcPath)).asInstanceOf[ObjectNode]
+    val histogram = crc.get("fileSizeHistogram")
+    histogram.get("fileCounts").asInstanceOf[ArrayNode].set(0, LongNode.valueOf(1L))
+    histogram.get("totalBytes").asInstanceOf[ArrayNode].set(0, LongNode.valueOf(100L))
+    val output = new HadoopFileIO(new Configuration())
+      .newOutputFile(crcPath.toString).create(false)
+    try output.write(mapper.writeValueAsBytes(crc))
+    finally output.close()
+  }
+
+  private val threeFiles = Seq("a", "b", "c").map(name => addFile(s"$name.parquet"))
+
+  test("SIMPLE CRC drops an inconsistent file size histogram instead of failing the commit") {
+    withTempDirAndEngine { (path, engine) =>
+      commitSimple(getCreateTxn(engine, path, testSchema), engine, threeFiles.map(addFileToRow): _*)
+      undercountFileSizeHistogram(path, 0)
+      checkCrcCorrect(engine, path, 0, 3, 300, Some(histogramForSize100Files(1)))
+
+      commitSimple(
+        getUpdateTxn(engine, path),
+        engine,
+        threeFiles.take(2).map(addFileToRemoveFileRow): _*)
+      checkCrcCorrect(engine, path, 1, 1, 100, None)
+    }
+  }
+
+  test("FULL CRC falls back to full replay when the file size histogram is inconsistent") {
+    withTempDirAndMetricsEngine { (path, engine) =>
+      commitSimple(getCreateTxn(engine, path, testSchema), engine, threeFiles.map(addFileToRow): _*)
+      getUpdateTxn(engine, path).commit(
+        engine,
+        actions(threeFiles.take(2).map(addFileToRemoveFileRow): _*))
+      undercountFileSizeHistogram(path, 0)
+      checkCrcCorrect(engine, path, 0, 3, 300, Some(histogramForSize100Files(1)))
+
+      val snapshot = Table.forPath(engine, path).getLatestSnapshot(engine)
+      // Table stats need only the required fields, so they build incrementally without failing.
+      val tableStats = snapshot.getStatistics.getTableStats(engine)
+      assert(tableStats.get().getNumFiles === 1L)
+      assert(tableStats.get().getTableSizeBytes === 100L)
+
+      engine.resetMetrics()
+      snapshot.writeChecksum(engine, Snapshot.ChecksumWriteMode.FULL)
+      assertMetrics(engine, Seq(1L, 0L), Nil, expChecksumReadSet = Seq(0L))
+      checkCrcCorrect(engine, path, 1, 1, 100, Some(histogramForSize100Files(1)))
     }
   }
 }

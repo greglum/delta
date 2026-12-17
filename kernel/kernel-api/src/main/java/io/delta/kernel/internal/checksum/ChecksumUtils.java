@@ -619,13 +619,22 @@ public class ChecksumUtils {
     } else {
       finalDomainMetadata = Optional.empty();
     }
-    logger.info(
-        "Successfully completed incremental CRC computation in {} ms",
-        System.currentTimeMillis() - startTime);
+    // Empty if the base histogram has fewer files or bytes than were removed.
     Optional<FileSizeHistogram> finalHistogram =
         lastSeenCrcInfo
             .getFileSizeHistogram()
-            .map(h -> state.addedFileSizeHistogram.plus(h).minus(state.removedFileSizeHistogram));
+            .flatMap(
+                h -> state.addedFileSizeHistogram.plus(h).tryMinus(state.removedFileSizeHistogram));
+    if (!canBuildWithOnlyRequiredFields && !finalHistogram.isPresent()) {
+      logger.info(
+          "Falling back to full replay after {}ms: "
+              + "base crc file size histogram is inconsistent with the removed files.",
+          System.currentTimeMillis() - startTime);
+      return Optional.empty();
+    }
+    logger.info(
+        "Successfully completed incremental CRC computation in {} ms",
+        System.currentTimeMillis() - startTime);
 
     Metadata finalMetadata = state.metadataFromLog.orElseGet(lastSeenCrcInfo::getMetadata);
     Protocol finalProtocol = state.protocolFromLog.orElseGet(lastSeenCrcInfo::getProtocol);

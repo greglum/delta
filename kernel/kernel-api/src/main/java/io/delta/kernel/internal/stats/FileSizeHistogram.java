@@ -263,6 +263,24 @@ public class FileSizeHistogram {
     totalBytes[index] -= fileSize;
   }
 
+  /**
+   * Same as {@link #remove}, but leaves the histogram unchanged and returns false when the bin has
+   * fewer files or bytes than the removal needs, which means the histogram is inconsistent.
+   *
+   * @param fileSize The size of the file in bytes
+   * @return true if the file size was removed
+   * @throws IllegalArgumentException if fileSize is negative
+   */
+  public boolean tryRemove(long fileSize) {
+    checkArgument(fileSize >= 0, "File size must be non-negative, got %s", fileSize);
+    int index = getBinIndex(fileSize);
+    if (totalBytes[index] < fileSize || fileCounts[index] <= 0) {
+      return false;
+    }
+    remove(fileSize);
+    return true;
+  }
+
   private int getBinIndex(long fileSize) {
     int index = Arrays.binarySearch(sortedBinBoundaries, fileSize);
     // When fileSize is not found in the array, binarySearch returns -(insertion_point) - 1
@@ -371,6 +389,27 @@ public class FileSizeHistogram {
 
     return new FileSizeHistogram(
         Arrays.copyOf(this.sortedBinBoundaries, length), resultCounts, resultBytes);
+  }
+
+  /**
+   * Same as {@link #minus}, but returns empty when the subtraction would result in negative counts
+   * or bytes, which means this histogram is inconsistent with the other one.
+   *
+   * @param other The histogram to subtract from this histogram
+   * @return A new histogram with the difference in statistics, or empty
+   * @throws IllegalArgumentException if the histograms have different bin boundaries
+   */
+  public Optional<FileSizeHistogram> tryMinus(FileSizeHistogram other) {
+    requireNonNull(other, "histogram to minus cannot be null");
+    checkArgument(
+        Arrays.equals(this.sortedBinBoundaries, other.sortedBinBoundaries),
+        "Cannot subtract histograms with different bin boundaries");
+    for (int i = 0; i < sortedBinBoundaries.length; i++) {
+      if (fileCounts[i] < other.fileCounts[i] || totalBytes[i] < other.totalBytes[i]) {
+        return Optional.empty();
+      }
+    }
+    return Optional.of(minus(other));
   }
 
   @Override
